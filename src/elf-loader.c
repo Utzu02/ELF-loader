@@ -40,6 +40,35 @@ void *map_elf(const char *filename)
 	return file;
 }
 
+int get_permissions(Elf64_Word p_flags)
+{
+	int permissions = 0;
+
+	if (p_flags & PF_R)
+		permissions += PROT_READ;
+	if (p_flags & PF_W)
+		permissions += PROT_WRITE;
+	if (p_flags & PF_X)
+		permissions += PROT_EXEC;
+
+	return permissions;
+}
+
+void check_pie(Elf64_Ehdr *elf_header)
+{
+	if (elf_header->e_ident[EI_MAG0] != ELFMAG0 ||
+	    elf_header->e_ident[EI_MAG1] != ELFMAG1 ||
+	    elf_header->e_ident[EI_MAG2] != ELFMAG2 ||
+	    elf_header->e_ident[EI_MAG3] != ELFMAG3) {
+		fprintf(stderr, "Not a valid ELF file\n");
+		exit(3);
+	}
+	if (elf_header->e_ident[EI_CLASS] != ELFCLASS64) {
+		fprintf(stderr, "Not a 64-bit ELF\n");
+		exit(4);
+	}
+}
+
 void load_and_run(const char *filename, int argc, char **argv, char **envp)
 {
 
@@ -54,17 +83,7 @@ void load_and_run(const char *filename, int argc, char **argv, char **envp)
 
 	Elf64_Ehdr *elf_header = (Elf64_Ehdr *)elf_contents;
 
-	if (elf_header->e_ident[EI_MAG0] != ELFMAG0 ||
-	    elf_header->e_ident[EI_MAG1] != ELFMAG1 ||
-	    elf_header->e_ident[EI_MAG2] != ELFMAG2 ||
-	    elf_header->e_ident[EI_MAG3] != ELFMAG3) {
-		fprintf(stderr, "Not a valid ELF file\n");
-		exit(3);
-	}
-	if (elf_header->e_ident[EI_CLASS] != ELFCLASS64) {
-		fprintf(stderr, "Not a 64-bit ELF\n");
-		exit(4);
-	}
+	check_pie(elf_header);
 
 	/**
 	 * TODO: Load PT_LOAD segments
@@ -82,55 +101,38 @@ void load_and_run(const char *filename, int argc, char **argv, char **envp)
 	unsigned long random_offset = 0;
 
 	for (int i = 0; i < elf_header->e_phnum; i++) {
-		if (program_headers[i].p_type != PT_LOAD)
-			continue;
+		if (program_headers[i].p_type == PT_LOAD) {
+			Elf64_Addr segment_vaddr = program_headers[i].p_vaddr;
+			Elf64_Addr page_start = segment_vaddr & ~(PAGE_SIZE - 1);
+			size_t total_size = segment_vaddr + program_headers[i].p_memsz - page_start;
+			int segment_permissions = get_permissions(program_headers[i].p_flags);
+			void *segment_addr;
 
-		Elf64_Addr segment_vaddr = program_headers[i].p_vaddr;
-		Elf64_Addr page_start = segment_vaddr & ~(PAGE_SIZE - 1);
-		size_t total_size = segment_vaddr + program_headers[i].p_memsz - page_start;
+			if (is_pie && load_base == 0) {
+				getrandom(&random_offset, sizeof(random_offset), 0);
+				random_offset = (random_offset & 0xFFFFFFFF);
+				segment_addr = mmap((void *)random_offset, total_size,
+							segment_permissions | PROT_WRITE, mmap_flags, -1, 0);
+				load_base = (uintptr_t)segment_addr - page_start;
+			} else {
+				segment_addr = mmap((void *)(page_start + load_base), total_size,
+							segment_permissions | PROT_WRITE, mmap_flags, -1, 0);
+			}
 
-		void *segment_addr;
+			void *data_start = (char *)segment_addr + (segment_vaddr - page_start);
 
-		if (is_pie && load_base == 0) {
-			getrandom(&random_offset, sizeof(random_offset), 0);
-			random_offset = (random_offset & 0xFFFFFFFF);
-			segment_addr = mmap((void *)random_offset, total_size, flags, mmap_flags, -1, 0);
-			load_base = (uintptr_t)segment_addr - page_start;
-		} else {
-			segment_addr = mmap((void *)(page_start + load_base), total_size,
-					    flags, mmap_flags, -1, 0);
+			memcpy(data_start, (char *)elf_contents + program_headers[i].p_offset, program_headers[i].p_filesz);
+
+			if (program_headers[i].p_memsz > program_headers[i].p_filesz) {
+				void *bss_start = (char *)data_start + program_headers[i].p_filesz;
+				size_t bss_size = program_headers[i].p_memsz - program_headers[i].p_filesz;
+
+				memset(bss_start, 0, bss_size);
+			}
+
+			mprotect((void *)(page_start + load_base), total_size, segment_permissions);
 		}
-
-		void *data_start = (char *)segment_addr + (segment_vaddr - page_start);
-
-		memcpy(data_start, (char *)elf_contents + program_headers[i].p_offset, program_headers[i].p_filesz);
-
-		if (program_headers[i].p_memsz > program_headers[i].p_filesz) {
-			void *bss_start = (char *)data_start + program_headers[i].p_filesz;
-			size_t bss_size = program_headers[i].p_memsz - program_headers[i].p_filesz;
-
-			memset(bss_start, 0, bss_size);
-		}
-
-		/*
-		 * TODO: Load Memory Regions with Correct Permissions
-		 * For each PT_LOAD segment:
-		 *	- Set memory permissions according to program header p_flags (PF_R, PF_W, PF_X).
-		 *	- Use mprotect() or map with the correct permissions directly using mmap().
-		 */
-
-		int permissions = 0;
-
-		if (program_headers[i].p_flags & PF_R)
-			permissions |= PROT_READ;
-		if (program_headers[i].p_flags & PF_W)
-			permissions |= PROT_WRITE;
-		if (program_headers[i].p_flags & PF_X)
-			permissions |= PROT_EXEC;
-
-		mprotect((void *)(page_start + load_base), total_size, permissions);
 	}
-
 	// TODO: Setup process stack
 	void *stack = mmap(NULL, STACK_SIZE, flags, mmap_flags, -1, 0);
 	char *stack_ptr = (char *)stack + STACK_SIZE;
@@ -172,25 +174,9 @@ void load_and_run(const char *filename, int argc, char **argv, char **envp)
 	uint64_t *stack_top = (uint64_t *)stack_ptr;
 	uintptr_t phdr_address = 0;
 
-	for (int i = 0; i < elf_header->e_phnum; i++) {
-		if (program_headers[i].p_type == PT_PHDR) {
+	for (int i = 0; i < elf_header->e_phnum; i++)
+		if (program_headers[i].p_type == PT_PHDR)
 			phdr_address = program_headers[i].p_vaddr + load_base;
-			break;
-		}
-	}
-
-	if (phdr_address == 0) {
-		for (int i = 0; i < elf_header->e_phnum; i++) {
-			if (program_headers[i].p_type == PT_LOAD &&
-			    elf_header->e_phoff >= program_headers[i].p_offset &&
-			    elf_header->e_phoff < program_headers[i].p_offset + program_headers[i].p_filesz) {
-				uintptr_t offset = elf_header->e_phoff - program_headers[i].p_offset;
-
-				phdr_address = program_headers[i].p_vaddr + load_base + offset;
-				break;
-			}
-		}
-	}
 
 	uint64_t auxv[] = {
 		AT_PHDR, phdr_address,
@@ -210,9 +196,8 @@ void load_and_run(const char *filename, int argc, char **argv, char **envp)
 		AT_NULL, 0
 	};
 
-	int auxv_count = sizeof(auxv) / sizeof(auxv[0]);
-
-	for (int i = auxv_count - 1; i >= 0; i--) {
+	/// avem 15 perechi indexat de la 0 -> ultimul element e indexat la 29
+	for (int i = 29; i >= 0; i--) {
 		stack_top--;
 		*stack_top = auxv[i];
 	}
