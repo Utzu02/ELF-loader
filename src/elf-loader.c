@@ -111,24 +111,15 @@ void load_and_run(const char *filename, int argc, char **argv, char **envp)
 			if (is_pie && load_base == 0) {
 				getrandom(&random_offset, sizeof(random_offset), 0);
 				random_offset = (random_offset & 0xFFFFFFFF);
-				segment_addr = mmap((void *)random_offset, total_size,
-							segment_permissions | PROT_WRITE, mmap_flags, -1, 0);
+				segment_addr = mmap((void *)random_offset, total_size, PROT_WRITE, mmap_flags, -1, 0);
 				load_base = (uintptr_t)segment_addr - page_start;
 			} else {
-				segment_addr = mmap((void *)(page_start + load_base), total_size,
-							segment_permissions | PROT_WRITE, mmap_flags, -1, 0);
+				segment_addr = mmap((void *)(page_start + load_base), total_size, PROT_WRITE, mmap_flags, -1, 0);
 			}
 
 			void *data_start = (char *)segment_addr + (segment_vaddr - page_start);
 
 			memcpy(data_start, (char *)elf_contents + program_headers[i].p_offset, program_headers[i].p_filesz);
-
-			if (program_headers[i].p_memsz > program_headers[i].p_filesz) {
-				void *bss_start = (char *)data_start + program_headers[i].p_filesz;
-				size_t bss_size = program_headers[i].p_memsz - program_headers[i].p_filesz;
-
-				memset(bss_start, 0, bss_size);
-			}
 
 			mprotect((void *)(page_start + load_base), total_size, segment_permissions);
 		}
